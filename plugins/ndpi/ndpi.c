@@ -635,6 +635,11 @@ static void EveCallback(ThreadVars *tv, const Packet *p, Flow *f, SCJsonBuilder 
     /* Use ndpi_dpi2json to get a JSON with nDPI metadata */
     ndpi_dpi2json(threadctx->ndpi, flowctx->ndpi_flow, flowctx->detected_l7_protocol, &serializer);
 
+    /* Add TCP fingerprint (not included by ndpi_dpi2json) */
+    if (flowctx->ndpi_flow->tcp.fingerprint)
+        ndpi_serialize_string_string(
+                &serializer, "tcp_fingerprint", flowctx->ndpi_flow->tcp.fingerprint);
+
     buffer = ndpi_serializer_get_buffer(&serializer, &buffer_len);
 
     if (buffer != NULL && buffer_len > 0) {

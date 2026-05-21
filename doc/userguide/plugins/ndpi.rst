@@ -33,6 +33,7 @@ Once the nDPI plugin is loaded, the following keyword are available:
 
 - ``ndpi-protocol``
 - ``ndpi-risk``
+- ``ndpi-category``
 
 ``ndpi-protocol``
 =================
@@ -101,3 +102,38 @@ Here is an example of a rule matching HTTP traffic transferring a binary applica
 .. container:: example-rule
 
     alert tcp any any -> any any (msg:"Binary application transfer over HTTP"; :example-rule-emphasis:`requires:keyword ndpi-protocol, keyword ndpi-risk; ndpi-protocol:HTTP; ndpi-risk:NDPI_BINARY_APPLICATION_TRANSFER;` sid:1;)
+
+``ndpi-category``
+=================
+
+Match on the Layer-7 category detected by nDPI. Categories group
+related protocols (for example ``Web``, ``Media``, ``SocialNetwork``,
+``VPN``) and provide a coarser-grained classification than the
+protocol itself.
+
+Rules using the ``ndpi-category`` keyword should check if the
+keyword exists with ``requires``, for example::
+
+  requires: keyword ndpi-category
+
+Syntax::
+
+    ndpi-category:[!]<category>;
+
+Where ``<category>`` is one of the categories supported by nDPI.
+Please check ``ndpiReader -H`` for the full list.
+
+A single rule may contain either one positive ``ndpi-category``
+match or multiple negated matches with distinct categories.
+
+Examples::
+
+    ndpi-category:VPN;
+    ndpi-category:!Web;
+    ndpi-category:!Web; ndpi-category:!Media;
+
+Here is an example of a rule alerting on any traffic categorised as VPN:
+
+.. container:: example-rule
+
+    alert ip any any -> any any (msg:"VPN traffic detected"; :example-rule-emphasis:`requires:keyword ndpi-category; ndpi-category:VPN;` sid:1;)

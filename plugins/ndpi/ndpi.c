@@ -37,6 +37,7 @@ static SCThreadStorageId thread_storage_id = { .id = -1 };
 static SCFlowStorageId flow_storage_id = { .id = -1 };
 static int ndpi_protocol_keyword_id = -1;
 static int ndpi_risk_keyword_id = -1;
+static int ndpi_category_keyword_id = -1;
 
 struct NdpiThreadContext {
     struct ndpi_detection_module_struct *ndpi;
@@ -57,6 +58,11 @@ typedef struct DetectnDPIRiskData_ {
     ndpi_risk risk_mask; /* uint64 */
     bool negated;
 } DetectnDPIRiskData;
+
+typedef struct DetectnDPICategoryData_ {
+    ndpi_protocol_category_t category;
+    bool negated;
+} DetectnDPICategoryData;
 
 /**
  * Safe helper to get nDPI thread context. Returns NULL if storage
@@ -495,6 +501,130 @@ static void DetectnDPIRiskFree(DetectEngineCtx *de_ctx, void *ptr)
     SCFree(ptr);
 }
 
+/* --- ndpi-category keyword --- */
+
+static int DetectnDPICategoryPacketMatch(
+        DetectEngineThreadCtx *det_ctx, Packet *p, const Signature *s, const SigMatchCtx *ctx)
+{
+    SCEnter();
+
+    const Flow *f = p->flow;
+    if (f == NULL) {
+        SCLogDebug("packet %" PRIu64 ": no flow", PcapPacketCntGet(p));
+        SCReturnInt(0);
+    }
+
+    struct NdpiFlowContext *flowctx = NdpiGetFlowContext(f);
+    if (flowctx == NULL) {
+        SCLogDebug("packet %" PRIu64 ": no flowctx", PcapPacketCntGet(p));
+        SCReturnInt(0);
+    }
+
+    const DetectnDPICategoryData *data = (const DetectnDPICategoryData *)ctx;
+
+    if (!flowctx->detection_completed) {
+        SCLogDebug("packet %" PRIu64 ": ndpi category not yet detected", PcapPacketCntGet(p));
+        SCReturnInt(0);
+    }
+
+    bool r = (flowctx->detected_l7_protocol.category == data->category);
+    r = r ^ data->negated;
+
+    if (r) {
+        SCLogDebug("ndpi category match on category = %d (match %d)",
+                flowctx->detected_l7_protocol.category, data->category);
+        SCReturnInt(1);
+    }
+
+    SCReturnInt(0);
+}
+
+static DetectnDPICategoryData *DetectnDPICategoryParse(const char *arg, bool negate)
+{
+    DetectnDPICategoryData *data;
+    struct ndpi_detection_module_struct *ndpi_struct;
+    int category_id;
+
+    ndpi_struct = ndpi_init_detection_module(NULL);
+    if (unlikely(ndpi_struct == NULL))
+        return NULL;
+
+    ndpi_finalize_initialization(ndpi_struct);
+
+    category_id = ndpi_get_category_id(ndpi_struct, (char *)arg);
+    ndpi_exit_detection_module(ndpi_struct);
+
+    if (category_id < 0) {
+        SCLogError("failure parsing nDPI category '%s'", arg);
+        return NULL;
+    }
+
+    data = SCMalloc(sizeof(DetectnDPICategoryData));
+    if (unlikely(data == NULL))
+        return NULL;
+
+    data->category = (ndpi_protocol_category_t)category_id;
+    data->negated = negate;
+
+    return data;
+}
+
+static bool nDPICategoryDataHasConflicts(
+        const DetectnDPICategoryData *us, const DetectnDPICategoryData *them)
+{
+    /* check for mix of negated and non negated */
+    if (them->negated ^ us->negated)
+        return true;
+
+    /* check for multiple non-negated */
+    if (!us->negated)
+        return true;
+
+    /* check for duplicate */
+    if (us->category == them->category)
+        return true;
+
+    return false;
+}
+
+static int DetectnDPICategorySetup(DetectEngineCtx *de_ctx, Signature *s, const char *arg)
+{
+    DetectnDPICategoryData *data = DetectnDPICategoryParse(arg, s->init_data->negated);
+    if (data == NULL)
+        goto error;
+
+    SigMatch *tsm = s->init_data->smlists[DETECT_SM_LIST_MATCH];
+    for (; tsm != NULL; tsm = tsm->next) {
+        if (tsm->type == ndpi_category_keyword_id) {
+            const DetectnDPICategoryData *them = (const DetectnDPICategoryData *)tsm->ctx;
+
+            if (nDPICategoryDataHasConflicts(data, them)) {
+                SCLogError("invalid ndpi-category combination: only one "
+                           "positive match per rule, and negations must be unique");
+                goto error;
+            }
+        }
+    }
+
+    if (SCSigMatchAppendSMToList(de_ctx, s, ndpi_category_keyword_id, (SigMatchCtx *)data,
+                DETECT_SM_LIST_MATCH) == NULL) {
+        goto error;
+    }
+    return 0;
+
+error:
+    if (data != NULL)
+        SCFree(data);
+    return -1;
+}
+
+static void DetectnDPICategoryFree(DetectEngineCtx *de_ctx, void *ptr)
+{
+    SCFree(ptr);
+}
+
+/* --- EVE callback --- */
+
 static void EveCallback(ThreadVars *tv, const Packet *p, Flow *f, SCJsonBuilder *jb, void *data)
 {
     /* Adding ndpi info to EVE requires a flow. */
@@ -536,7 +666,7 @@ static void EveCallback(ThreadVars *tv, const Packet *p, Flow *f, SCJsonBuilder 
     ndpi_term_serializer(&serializer);
 }
 
-static void NdpInitRiskKeyword(void)
+static void NdpiInitKeywords(void)
 {
     /* SCSigTableAppLiteElmt and SCDetectHelperKeywordRegister don't yet
      * support all the fields required to register the nDPI keywords,
@@ -565,6 +695,18 @@ static void NdpInitRiskKeyword(void)
     sigmatch_table[ndpi_risk_keyword_id].Setup = DetectnDPIRiskSetup;
     sigmatch_table[ndpi_risk_keyword_id].Free = DetectnDPIRiskFree;
     sigmatch_table[ndpi_risk_keyword_id].flags =
+            (SIGMATCH_QUOTES_OPTIONAL | SIGMATCH_HANDLE_NEGATION);
+
+    ndpi_category_keyword_id = SCDetectHelperNewKeywordId();
+    SCLogDebug("Registered new ndpi-category keyword with ID %" PRIu32, ndpi_category_keyword_id);
+
+    sigmatch_table[ndpi_category_keyword_id].name = "ndpi-category";
+    sigmatch_table[ndpi_category_keyword_id].desc = "match on the detected nDPI category";
+    sigmatch_table[ndpi_category_keyword_id].url = "/rules/ndpi-category.html";
+    sigmatch_table[ndpi_category_keyword_id].Match = DetectnDPICategoryPacketMatch;
+    sigmatch_table[ndpi_category_keyword_id].Setup = DetectnDPICategorySetup;
+    sigmatch_table[ndpi_category_keyword_id].Free = DetectnDPICategoryFree;
+    sigmatch_table[ndpi_category_keyword_id].flags =
             (SIGMATCH_QUOTES_OPTIONAL | SIGMATCH_HANDLE_NEGATION);
 }
 
@@ -597,7 +739,7 @@ static void NdpiInit(void)
     /* Register an EVE callback. */
     SCEveRegisterCallback(EveCallback, NULL);
 
-    NdpInitRiskKeyword();
+    NdpiInitKeywords();
 }
 
 const SCPlugin PluginRegistration = {
